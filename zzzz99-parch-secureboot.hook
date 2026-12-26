@@ -1,0 +1,19 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = amd-ucode
+Target = grub
+Target = intel-ucode
+Target = linux
+Target = linux-*
+Target = mkinitcpio
+Target = parch-secureboot
+Target = refind
+Target = shim-signed-bin
+Target = systemd-ukify
+
+[Action]
+Description = Rebuilding Parch Secure Boot files
+When = PostTransaction
+Exec = /usr/bin/parch-secureboot update --quiet

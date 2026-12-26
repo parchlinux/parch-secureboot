@@ -1,0 +1,975 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config_dir=/etc/parch-secureboot
+legacy_config_dir=/etc/parch-grub/secureboot
+key_file=$config_dir/mok.key
+cert_file=$config_dir/mok.crt
+cert_der=$config_dir/mok.der
+gpg_home=$config_dir/gnupg
+gpg_public=$config_dir/grub-signing.pub
+gpg_fingerprint_file=$config_dir/grub-signing.fingerprint
+esp_file=$config_dir/esp
+mode_file=$config_dir/mode
+bootloader_file=$config_dir/bootloader
+boot_staging=/boot/parch-grub-secureboot
+boot_dirname=ParchSecureBoot
+boot_label='Parch Linux Secure Boot'
+
+die() {
+  printf 'parch-secureboot: %s\n' "$*" >&2
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "required command is missing: $1"
+}
+
+as_root() {
+  (( EUID == 0 )) || die 'run this command as root (use sudo)'
+}
+
+check_platform() {
+  [[ -d /sys/firmware/efi ]] || die 'Secure Boot setup requires a booted UEFI system'
+  [[ $(uname -m) == x86_64 ]] || die 'this shim package currently supports x86_64 only'
+  [[ -r /usr/share/shim-signed/shimx64.efi ]] ||
+    die 'shim-signed-bin is missing; install it first'
+  [[ -r /usr/share/shim-signed/mmx64.efi ]] ||
+    die 'MokManager is missing from shim-signed-bin'
+  for cmd in blkid df efibootmgr findmnt gpg lsblk mokutil openssl sbsign sbverify; do
+    need "$cmd"
+  done
+}
+
+validate_esp() {
+  local esp=$1 fstype
+  [[ -d $esp ]] || die "ESP mount point does not exist: $esp"
+  mountpoint -q -- "$esp" || die "ESP is not mounted: $esp"
+  fstype=$(findmnt -rn -o FSTYPE --target "$esp")
+  case $fstype in
+    vfat|fat|msdos) ;;
+    *) die "ESP must be mounted as FAT; $esp is $fstype" ;;
+  esac
+  realpath -e -- "$esp"
+}
+
+find_esp() {
+  local requested=${1:-} candidate resolved fstype source
+  local -a candidates=() unique=()
+  if [[ -n $requested ]]; then
+    validate_esp "$requested"
+    return
+  fi
+
+  for candidate in /efi /boot/efi /boot; do
+    [[ -d $candidate ]] || continue
+    mountpoint -q -- "$candidate" || continue
+    fstype=$(findmnt -rn -o FSTYPE --target "$candidate")
+    case $fstype in
+      vfat|fat|msdos) candidates+=("$(realpath -e -- "$candidate")") ;;
+    esac
+  done
+
+  for candidate in "${candidates[@]}"; do
+    local seen=0 item
+    source=$(findmnt -rn -o SOURCE --mountpoint "$candidate")
+    for item in "${unique[@]}"; do
+      [[ $item == "$source" ]] && seen=1
+    done
+    if (( ! seen )); then
+      unique+=("$source")
+      resolved=$candidate
+    fi
+  done
+
+  (( ${#unique[@]} == 1 )) || {
+    if (( ${#unique[@]} == 0 )); then
+      die 'could not auto-detect a mounted FAT ESP; pass its mount point, for example /efi'
+    fi
+    die 'found more than one mounted FAT partition; pass the intended ESP mount point'
+  }
+  validate_esp "$resolved"
+}
+
+ensure_config_dir() {
+  install -d -o root -g root -m 0700 "$config_dir"
+  chmod 0700 "$config_dir"
+}
+
+make_mok_key() {
+  local has_key=0 has_cert=0 has_der=0
+  [[ -e $key_file ]] && has_key=1
+  [[ -e $cert_file ]] && has_cert=1
+  [[ -e $cert_der ]] && has_der=1
+
+  if (( has_key && has_cert )); then
+    if (( ! has_der )); then
+      openssl x509 -in "$cert_file" -outform DER -out "$cert_der"
+    fi
+    chmod 0600 "$key_file"
+    chmod 0644 "$cert_file" "$cert_der"
+    return
+  fi
+  if (( has_key || has_cert || has_der )); then
+    die "incomplete MOK files exist in $config_dir; refusing to overwrite them"
+  fi
+
+  umask 077
+  openssl req -new -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
+    -subj '/CN=Parch Linux Machine Owner Key/' \
+    -addext 'basicConstraints=critical,CA:FALSE' \
+    -addext 'keyUsage=critical,digitalSignature' \
+    -keyout "$key_file" -out "$cert_file"
+  openssl x509 -in "$cert_file" -outform DER -out "$cert_der"
+  chmod 0600 "$key_file"
+  chmod 0644 "$cert_file" "$cert_der"
+  printf 'Created machine-specific MOK files in %s.\n' "$config_dir"
+}
+
+make_grub_signing_key() {
+  local fingerprint
+  install -d -o root -g root -m 0700 "$gpg_home"
+  chmod 0700 "$gpg_home"
+
+  if [[ ! -s $gpg_fingerprint_file ]]; then
+    fingerprint=$(gpg --batch --homedir "$gpg_home" --with-colons --list-secret-keys 2>/dev/null |
+      awk -F: '$1 == "fpr" { print $10; exit }')
+    if [[ -z $fingerprint ]]; then
+      gpg --batch --homedir "$gpg_home" --pinentry-mode loopback --passphrase '' \
+        --quick-generate-key 'Parch GRUB file signing key' rsa3072 sign 0 >/dev/null
+      fingerprint=$(gpg --batch --homedir "$gpg_home" --with-colons --list-secret-keys |
+        awk -F: '$1 == "fpr" { print $10; exit }')
+    fi
+    [[ -n $fingerprint ]] || die 'could not create or find the GRUB file-signing key'
+    printf '%s\n' "$fingerprint" > "$gpg_fingerprint_file"
+    chmod 0600 "$gpg_fingerprint_file"
+  fi
+
+  IFS= read -r fingerprint < "$gpg_fingerprint_file"
+  [[ -n $fingerprint ]] || die 'the GRUB file-signing fingerprint is empty'
+  gpg --batch --homedir "$gpg_home" --export "$fingerprint" > "$gpg_public.new"
+  [[ -s $gpg_public.new ]] || die 'could not export the GRUB verification key'
+  chmod 0644 "$gpg_public.new"
+  mv -f -- "$gpg_public.new" "$gpg_public"
+}
+
+record_setup() {
+  local esp=$1 bootloader=$2 mode=$3
+  printf '%s\n' "$esp" > "$esp_file"
+  printf '%s\n' "$bootloader" > "$bootloader_file"
+  printf '%s\n' "$mode" > "$mode_file"
+  chmod 0600 "$esp_file" "$bootloader_file" "$mode_file"
+}
+
+read_esp() {
+  [[ -s $esp_file ]] || die 'Secure Boot is not enabled; run: sudo parch-secureboot enable'
+  local esp
+  IFS= read -r esp < "$esp_file"
+  validate_esp "$esp"
+}
+
+read_mode() {
+  local mode=grub
+  if [[ -s $mode_file ]]; then
+    IFS= read -r mode < "$mode_file"
+  fi
+  case $mode in
+    grub|uki) printf '%s\n' "$mode" ;;
+    *) die "invalid saved Secure Boot mode '$mode' in $mode_file" ;;
+  esac
+}
+
+read_bootloader() {
+  local bootloader=grub
+  if [[ -s $bootloader_file ]]; then
+    IFS= read -r bootloader < "$bootloader_file"
+  fi
+  case $bootloader in
+    grub|refind) printf '%s\n' "$bootloader" ;;
+    *) die "invalid saved Secure Boot bootloader '$bootloader' in $bootloader_file" ;;
+  esac
+}
+
+select_bootloader() {
+  case $1 in
+    grub)
+      boot_dirname=ParchSecureBoot
+      boot_label='Parch Linux Secure Boot'
+      ;;
+    refind)
+      boot_dirname=ParchSecureBootRefind
+      boot_label='Parch Linux Secure Boot (rEFInd)'
+      ;;
+    *) die "unknown Secure Boot bootloader '$1'" ;;
+  esac
+}
+
+migrate_legacy_config() {
+  local file mode migrated=0
+  [[ -s $legacy_config_dir/esp ]] || return 0
+  ensure_config_dir
+  for file in mok.key mok.crt mok.der esp mode grub-signing.pub grub-signing.fingerprint; do
+    [[ -f $legacy_config_dir/$file && ! -L $legacy_config_dir/$file ]] || continue
+    [[ -e $config_dir/$file ]] && continue
+    case $file in
+      mok.key|grub-signing.fingerprint) mode=0600 ;;
+      *) mode=0644 ;;
+    esac
+    install -m "$mode" "$legacy_config_dir/$file" "$config_dir/$file"
+    migrated=1
+  done
+  if [[ -d $legacy_config_dir/gnupg && ! -e $gpg_home ]]; then
+    cp -a -- "$legacy_config_dir/gnupg" "$gpg_home"
+    chown -R root:root "$gpg_home"
+    chmod 0700 "$gpg_home"
+    migrated=1
+  fi
+  if [[ -s $mode_file && ! -e $bootloader_file ]]; then
+    printf 'grub\n' > "$bootloader_file"
+    chmod 0600 "$bootloader_file"
+    migrated=1
+  fi
+  if (( migrated )); then
+    printf 'Moved existing Secure Boot configuration into %s; the old directory was kept as a backup.\n' "$config_dir"
+  fi
+}
+
+ensure_cmdline() {
+  local raw token line='' first=1
+  local cmdline_file=/etc/kernel/cmdline
+  if [[ -s $cmdline_file ]]; then
+    return
+  fi
+  [[ -r /proc/cmdline ]] || die 'cannot read /proc/cmdline to create /etc/kernel/cmdline'
+  raw=$(</proc/cmdline)
+  local -a words=()
+  read -r -a words <<< "$raw"
+  for token in "${words[@]}"; do
+    case $token in
+      BOOT_IMAGE=*|initrd=*) continue ;;
+    esac
+    if (( first )); then
+      line=$token
+      first=0
+    else
+      line+=" $token"
+    fi
+  done
+  [[ -n $line ]] || die 'running kernel command line is empty'
+  install -d -m 0755 /etc/kernel
+  printf '%s\n' "$line" > "$cmdline_file"
+  chmod 0644 "$cmdline_file"
+  printf 'Saved the current kernel command line to %s.\n' "$cmdline_file"
+}
+
+check_esp_capacity() {
+  local esp=$1 image=$2 name target size required available reclaimable=0
+  local efi_dir="$esp/EFI/$boot_dirname"
+  local -a owned=(grubx64.efi shimx64.efi mmx64.efi Parch-MOK.der)
+  if [[ $boot_dirname == ParchSecureBootRefind ]]; then
+    owned+=(refind.conf)
+  fi
+  required=$(stat -c '%s' "$image")
+  required=$((required + $(stat -c '%s' /usr/share/shim-signed/shimx64.efi)))
+  required=$((required + $(stat -c '%s' /usr/share/shim-signed/mmx64.efi)))
+  required=$((required + $(stat -c '%s' "$cert_der") + 1048576))
+  if [[ ${3:-} ]]; then
+    required=$((required + $(stat -c '%s' "$3")))
+  fi
+
+  for name in "${owned[@]}"; do
+    target="$efi_dir/$name"
+    if [[ -e $target || -L $target ]]; then
+      [[ -f $target && ! -L $target ]] || die "refusing to replace non-regular file in Parch's EFI directory: $target"
+      size=$(stat -c '%s' "$target")
+      reclaimable=$((reclaimable + size))
+    fi
+  done
+  if [[ $boot_dirname == ParchSecureBootRefind ]]; then
+    target="$esp/EFI/Linux/ParchLinux.efi"
+    if [[ -e $target || -L $target ]]; then
+      [[ -f $target && ! -L $target ]] || die "refusing to replace non-regular file: $target"
+      size=$(stat -c '%s' "$target")
+      reclaimable=$((reclaimable + size))
+    fi
+  fi
+  available=$(df -B1 --output=avail "$esp" | tail -n 1 | tr -d '[:space:]')
+  [[ $available =~ ^[0-9]+$ ]] || die "could not read free space for ESP $esp"
+  (( available + reclaimable >= required )) ||
+    die "ESP space check failed: need about $required bytes for Parch's files, have $((available + reclaimable)) bytes after replacing Parch's existing files"
+}
+
+deploy_efi_image() (
+  local esp=$1 image=$2
+  local efi_dir="$esp/EFI/$boot_dirname" backup_dir='' temp_dir='' name available reclaimable=0 required
+  local update_started=0 committed=0
+  local -a owned=(grubx64.efi shimx64.efi mmx64.efi Parch-MOK.der)
+
+  check_esp_capacity "$esp" "$image"
+  install -d -m 0755 "$efi_dir"
+  backup_dir=$(mktemp -d "$config_dir/.efi-backup.XXXXXXXX")
+  for name in "${owned[@]}"; do
+    if [[ -e $efi_dir/$name || -L $efi_dir/$name ]]; then
+      [[ -f $efi_dir/$name && ! -L $efi_dir/$name ]] || die "refusing to replace non-regular file: $efi_dir/$name"
+      cp -p -- "$efi_dir/$name" "$backup_dir/$name"
+    fi
+  done
+
+  rollback_efi_deploy() {
+    local restore
+    if (( update_started && ! committed )); then
+      for restore in "${owned[@]}"; do
+        if [[ -f $backup_dir/$restore ]]; then
+          cp -p -- "$backup_dir/$restore" "$efi_dir/$restore" ||
+            printf 'parch-secureboot: failed to restore %s from the local backup %s\n' "$efi_dir/$restore" "$backup_dir/$restore" >&2
+        else
+          rm -f -- "$efi_dir/$restore"
+        fi
+      done
+    fi
+    [[ -z $temp_dir ]] || rm -rf -- "$temp_dir"
+    [[ -z $backup_dir ]] || rm -rf -- "$backup_dir"
+  }
+  trap rollback_efi_deploy EXIT
+
+  update_started=1
+  for name in "${owned[@]}"; do
+    rm -f -- "$efi_dir/$name"
+  done
+  temp_dir=$(mktemp -d "$efi_dir/.parch-update.XXXXXXXX")
+  install -m 0644 /usr/share/shim-signed/shimx64.efi "$temp_dir/shimx64.efi"
+  install -m 0644 /usr/share/shim-signed/mmx64.efi "$temp_dir/mmx64.efi"
+  install -m 0644 "$cert_der" "$temp_dir/Parch-MOK.der"
+  install -m 0644 "$image" "$temp_dir/grubx64.efi"
+  mv -f -- "$temp_dir/shimx64.efi" "$efi_dir/shimx64.efi"
+  mv -f -- "$temp_dir/mmx64.efi" "$efi_dir/mmx64.efi"
+  mv -f -- "$temp_dir/Parch-MOK.der" "$efi_dir/Parch-MOK.der"
+  mv -f -- "$temp_dir/grubx64.efi" "$efi_dir/grubx64.efi"
+  committed=1
+  rm -rf -- "$temp_dir" "$backup_dir"
+  trap - EXIT
+)
+
+deploy_refind_files() (
+  local esp=$1 refind_image=$2 uki_image=$3 refind_config=$4
+  local efi_dir="$esp/EFI/$boot_dirname" uki_dir="$esp/EFI/Linux" uki_path="$esp/EFI/Linux/ParchLinux.efi"
+  local backup_dir='' temp_dir='' uki_temp='' target relative committed=0 update_started=0
+  local -a owned=(grubx64.efi shimx64.efi mmx64.efi Parch-MOK.der refind.conf)
+  check_esp_capacity "$esp" "$refind_image" "$uki_image"
+  install -d -m 0755 "$efi_dir" "$uki_dir"
+  backup_dir=$(mktemp -d "$config_dir/.efi-backup.XXXXXXXX")
+  temp_dir=$(mktemp -d "$efi_dir/.parch-refind-update.XXXXXXXX")
+  for relative in "${owned[@]}"; do
+    target="$efi_dir/$relative"
+    if [[ -e $target || -L $target ]]; then
+      [[ -f $target && ! -L $target ]] || die "refusing to replace non-regular file in Parch's EFI directory: $target"
+      install -d "$backup_dir/$(dirname "$relative")"
+      cp -p -- "$target" "$backup_dir/$relative"
+    fi
+  done
+  if [[ -e $uki_path || -L $uki_path ]]; then
+    [[ -f $uki_path && ! -L $uki_path ]] || die "refusing to replace non-regular file: $uki_path"
+    cp -p -- "$uki_path" "$backup_dir/ParchLinux.efi"
+  fi
+
+  rollback_refind_deploy() {
+    local restore
+    if (( update_started && ! committed )); then
+      for restore in "${owned[@]}"; do
+        if [[ -f $backup_dir/$restore ]]; then
+          install -d "$efi_dir/$(dirname "$restore")"
+          cp -p -- "$backup_dir/$restore" "$efi_dir/$restore" ||
+            printf 'parch-secureboot: failed to restore %s from %s\n' "$efi_dir/$restore" "$backup_dir/$restore" >&2
+        else
+          rm -f -- "$efi_dir/$restore"
+        fi
+      done
+      if [[ -f $backup_dir/ParchLinux.efi ]]; then
+        cp -p -- "$backup_dir/ParchLinux.efi" "$uki_path" ||
+          printf 'parch-secureboot: failed to restore %s from %s\n' "$uki_path" "$backup_dir/ParchLinux.efi" >&2
+      else
+        rm -f -- "$uki_path"
+      fi
+    fi
+    [[ -z $uki_temp ]] || rm -f -- "$uki_temp"
+    [[ -z $temp_dir ]] || rm -rf -- "$temp_dir"
+    [[ -z $backup_dir ]] || rm -rf -- "$backup_dir"
+  }
+  trap rollback_refind_deploy EXIT
+
+  install -m 0644 /usr/share/shim-signed/shimx64.efi "$temp_dir/shimx64.efi"
+  install -m 0644 /usr/share/shim-signed/mmx64.efi "$temp_dir/mmx64.efi"
+  install -m 0644 "$cert_der" "$temp_dir/Parch-MOK.der"
+  install -m 0644 "$refind_image" "$temp_dir/grubx64.efi"
+  install -m 0644 "$refind_config" "$temp_dir/refind.conf"
+  uki_temp=$(mktemp "$uki_dir/.ParchLinux.efi.XXXXXXXX")
+  install -m 0644 "$uki_image" "$uki_temp"
+
+  update_started=1
+  for relative in "${owned[@]}"; do
+    target="$efi_dir/$relative"
+    if [[ -f $temp_dir/$relative ]]; then
+      install -d "$(dirname "$target")"
+      mv -f -- "$temp_dir/$relative" "$target"
+    else
+      rm -f -- "$target"
+    fi
+  done
+  mv -f -- "$uki_temp" "$uki_path"
+  uki_temp=''
+  if [[ -d /usr/share/refind/themes/parch-minimal && -r /usr/share/refind/themes/parch-minimal/theme.conf ]]; then
+    rm -rf -- "$efi_dir/themes/parch-minimal"
+    install -d -m 0755 "$efi_dir/themes"
+    cp -r -- /usr/share/refind/themes/parch-minimal "$efi_dir/themes/parch-minimal"
+  fi
+  committed=1
+  rm -rf -- "$temp_dir" "$backup_dir"
+  trap - EXIT
+)
+
+build_signed_uki() (
+  local output=$1
+  local kernel=/boot/vmlinuz-linux
+  local initramfs=/boot/initramfs-linux.img
+  local temp_dir vendor_id
+  local -a initrd_args=()
+  need ukify
+  [[ -r $kernel ]] || die "missing $kernel; install the Parch linux kernel first"
+  [[ -r $initramfs ]] || die "missing $initramfs; generate the initramfs first"
+  [[ -r $key_file && -r $cert_file ]] || die "MOK signing key is missing from $config_dir"
+  ensure_cmdline
+
+  vendor_id=$(awk -F ': *' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo)
+  case $vendor_id in
+    GenuineIntel)
+      [[ ! -r /boot/intel-ucode.img ]] || initrd_args+=(--initrd /boot/intel-ucode.img)
+      ;;
+    AuthenticAMD)
+      [[ ! -r /boot/amd-ucode.img ]] || initrd_args+=(--initrd /boot/amd-ucode.img)
+      ;;
+  esac
+  initrd_args+=(--initrd "$initramfs")
+
+  temp_dir=$(mktemp -d "$config_dir/.uki.XXXXXXXX")
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  ukify build \
+    --linux "$kernel" \
+    "${initrd_args[@]}" \
+    --cmdline '@/etc/kernel/cmdline' \
+    --output "$temp_dir/parch.unsigned.efi"
+  sbsign --key "$key_file" --cert "$cert_file" \
+    --output "$temp_dir/parch.signed.efi" "$temp_dir/parch.unsigned.efi"
+  sbverify --cert "$cert_file" "$temp_dir/parch.signed.efi" >/dev/null
+  install -m 0644 "$temp_dir/parch.signed.efi" "$output"
+)
+
+build_uki() (
+  local esp=$1 temp_dir
+  temp_dir=$(mktemp -d "$config_dir/.uki.XXXXXXXX")
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  build_signed_uki "$temp_dir/parch.signed.efi"
+  deploy_efi_image "$esp" "$temp_dir/parch.signed.efi"
+)
+
+grub_boot_details() {
+  local boot_fs boot_target boot_source boot_uuid
+  boot_fs=$(findmnt -rn -o FSTYPE --target /boot)
+  case $boot_fs in
+    ext2|ext3|ext4) ;;
+    *) die "standalone GRUB mode needs an unencrypted ext2/3/4 filesystem for /boot; found $boot_fs" ;;
+  esac
+  boot_target=$(findmnt -rn -o TARGET --target /boot)
+  boot_source=$(findmnt -rn -o SOURCE --target /boot)
+  boot_source=${boot_source%%\[*}
+  boot_source=$(realpath -e -- "$boot_source")
+  case $boot_source in
+    /dev/mapper/*|/dev/dm-*) die 'standalone GRUB mode does not support an encrypted /boot filesystem' ;;
+  esac
+  boot_uuid=$(blkid -s UUID -o value "$boot_source")
+  [[ -n $boot_uuid ]] || die "could not get a filesystem UUID for /boot source $boot_source"
+  if [[ $boot_target == /boot ]]; then
+    printf '%s\n%s\n' "$boot_uuid" ''
+  else
+    printf '%s\n%s\n' "$boot_uuid" '/boot'
+  fi
+}
+
+refind_boot_details() {
+  local esp=$1 esp_source partuuid
+  esp_source=$(findmnt -rn -o SOURCE --mountpoint "$esp")
+  esp_source=${esp_source%%\[*}
+  esp_source=$(realpath -e -- "$esp_source")
+  partuuid=$(blkid -s PARTUUID -o value "$esp_source")
+  [[ -n $partuuid ]] || die "could not get a partition UUID for ESP source $esp_source"
+  printf '%s\n%s\n' "$partuuid" '/EFI/Linux/ParchLinux.efi'
+}
+
+build_refind() (
+  local esp=$1 partuuid loader_path temp_dir
+  local -a details=()
+  local refind_source=/usr/share/refind/refind_x64.efi
+  need sbsign
+  need sbverify
+  [[ -r $refind_source ]] || die 'rEFInd is missing; install the refind package first'
+  [[ -r $key_file && -r $cert_file ]] || die "MOK signing key is missing from $config_dir"
+  readarray -t details < <(refind_boot_details "$esp")
+  partuuid=${details[0]:-}
+  loader_path=${details[1]:-}
+  [[ -n $partuuid && -n $loader_path ]] || die 'could not determine rEFInd ESP volume or loader path'
+
+  temp_dir=$(mktemp -d "$config_dir/.refind.XXXXXXXX")
+  trap 'rm -rf -- "$temp_dir"' EXIT
+  sbsign --key "$key_file" --cert "$cert_file" \
+    --output "$temp_dir/refind.signed.efi" "$refind_source"
+  sbverify --cert "$cert_file" "$temp_dir/refind.signed.efi" >/dev/null
+  {
+    printf 'timeout 5\n'
+    printf 'resolution max\n'
+    printf 'scanfor manual\n'
+    if [[ -r /usr/share/refind/themes/parch-minimal/theme.conf ]]; then
+      printf 'use_graphics_for osx,linux\n'
+      printf 'include themes/parch-minimal/theme.conf\n'
+    fi
+    printf 'menuentry "Parch Linux" {\n'
+    printf '    volume %s\n' "$partuuid"
+    printf '    loader %s\n' "$loader_path"
+    printf '}\n'
+  } > "$temp_dir/refind.conf"
+
+  build_signed_uki "$temp_dir/ParchLinux.efi"
+  deploy_refind_files "$esp" "$temp_dir/refind.signed.efi" \
+    "$temp_dir/ParchLinux.efi" "$temp_dir/refind.conf"
+)
+
+gpg_sign_file() {
+  local fingerprint=$1 file=$2
+  gpg --batch --homedir "$gpg_home" --local-user "$fingerprint" \
+    --detach-sign --output "$file.sig" "$file"
+  gpg --batch --homedir "$gpg_home" --verify "$file.sig" "$file" >/dev/null
+}
+
+prune_boot_generations() {
+  local current=$1 path kept=0
+  local -a paths=()
+  mapfile -t paths < <(find "$boot_staging" -mindepth 1 -maxdepth 1 -type d -name 'generation-*' -printf '%T@ %p\n' |
+    sort -rn | cut -d ' ' -f 2-)
+  for path in "${paths[@]}"; do
+    [[ $path == "$current" ]] && continue
+    (( kept += 1 ))
+    (( kept <= 1 )) || rm -rf -- "$path"
+  done
+}
+
+build_standalone_grub() (
+  local esp=$1
+  local kernel=/boot/vmlinuz-linux
+  local initramfs=/boot/initramfs-linux.img
+  local vendor_id microcode='' fingerprint generation boot_uuid boot_prefix cmdline
+  local temp_dir gen_tmp gen_dir grub_cfg kernel_path initramfs_path microcode_path='' modules sbat_file
+  local -a boot_details=()
+  need grub-mkstandalone
+  [[ -r $kernel ]] || die "missing $kernel; install the Parch linux kernel first"
+  [[ -r $initramfs ]] || die "missing $initramfs; generate the initramfs first"
+  [[ -r $key_file && -r $cert_file ]] || die "MOK signing key is missing from $config_dir"
+  [[ -r /usr/share/grub/sbat.csv ]] || die 'GRUB SBAT metadata is missing at /usr/share/grub/sbat.csv'
+  ensure_cmdline
+  make_grub_signing_key
+  IFS= read -r fingerprint < "$gpg_fingerprint_file"
+  readarray -t boot_details < <(grub_boot_details)
+  boot_uuid=${boot_details[0]}
+  boot_prefix=${boot_details[1]}
+
+  vendor_id=$(awk -F ': *' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo)
+  case $vendor_id in
+    GenuineIntel) [[ ! -r /boot/intel-ucode.img ]] || microcode=/boot/intel-ucode.img ;;
+    AuthenticAMD) [[ ! -r /boot/amd-ucode.img ]] || microcode=/boot/amd-ucode.img ;;
+  esac
+  generation=$( {
+    sha256sum "$kernel" "$initramfs" /etc/kernel/cmdline
+    [[ -z $microcode ]] || sha256sum "$microcode"
+    printf '%s\n' "$fingerprint"
+  } | sha256sum | cut -c 1-16)
+  gen_dir="$boot_staging/generation-$generation"
+  install -d -m 0755 "$boot_staging"
+  gen_tmp=$(mktemp -d "$boot_staging/.generation.XXXXXXXX")
+  temp_dir=$(mktemp -d "$config_dir/.grub.XXXXXXXX")
+  trap 'rm -rf -- "$gen_tmp" "$temp_dir"' EXIT
+
+  sbsign --key "$key_file" --cert "$cert_file" \
+    --output "$gen_tmp/vmlinuz-linux.signed" "$kernel"
+  sbverify --cert "$cert_file" "$gen_tmp/vmlinuz-linux.signed" >/dev/null
+  gpg_sign_file "$fingerprint" "$gen_tmp/vmlinuz-linux.signed"
+  install -m 0644 "$initramfs" "$gen_tmp/initramfs-linux.img"
+  gpg_sign_file "$fingerprint" "$gen_tmp/initramfs-linux.img"
+  if [[ -n $microcode ]]; then
+    install -m 0644 "$microcode" "$gen_tmp/$(basename "$microcode")"
+    gpg_sign_file "$fingerprint" "$gen_tmp/$(basename "$microcode")"
+    microcode_path="$boot_prefix/parch-grub-secureboot/generation-$generation/$(basename "$microcode")"
+  fi
+
+  if [[ -d $gen_dir ]]; then
+    rm -rf -- "$gen_dir"
+  fi
+  mv -- "$gen_tmp" "$gen_dir"
+  gen_tmp=''
+
+  [[ -r $gen_dir/vmlinuz-linux.signed && -r $gen_dir/vmlinuz-linux.signed.sig &&
+    -r $gen_dir/initramfs-linux.img && -r $gen_dir/initramfs-linux.img.sig ]] ||
+    die 'signed kernel or initramfs staging files are incomplete'
+
+  kernel_path="$boot_prefix/parch-grub-secureboot/generation-$generation/vmlinuz-linux.signed"
+  initramfs_path="$boot_prefix/parch-grub-secureboot/generation-$generation/initramfs-linux.img"
+  cmdline=$(< /etc/kernel/cmdline)
+  [[ -n $cmdline && $cmdline != *$'\n'* ]] || die '/etc/kernel/cmdline must contain one non-empty line'
+  grub_cfg="$temp_dir/grub.cfg"
+  {
+    printf 'set check_signatures=enforce\nset timeout=3\nset default=0\n'
+    printf 'search --no-floppy --fs-uuid --set=root %s\n' "$boot_uuid"
+    printf 'linux %s %s\n' "$kernel_path" "$cmdline"
+    if [[ -n $microcode_path ]]; then
+      printf 'initrd %s %s\n' "$microcode_path" "$initramfs_path"
+    else
+      printf 'initrd %s\n' "$initramfs_path"
+    fi
+    printf 'boot\n'
+  } > "$grub_cfg"
+
+  modules='boot ext2 gcry_rsa gcry_sha256 gcry_sha512 linux normal part_gpt pgp pubkey search search_fs_uuid'
+  # GRUB 2.16 is built with global SBAT generation 6; the packaged CSV may lag at 4.
+  sbat_file="$temp_dir/sbat.csv"
+  awk -F, 'BEGIN { OFS="," } $1 == "grub" { $2=6 } { print }' \
+    /usr/share/grub/sbat.csv > "$sbat_file"
+  grep -q '^grub,6,' "$sbat_file" || die 'could not set the GRUB global SBAT generation to 6'
+  grub-mkstandalone \
+    --format=x86_64-efi \
+    --output="$temp_dir/grub.unsigned.efi" \
+    --modules="$modules" \
+    --install-modules="$modules" \
+    --pubkey="$gpg_public" \
+    --sbat="$sbat_file" \
+    "boot/grub/grub.cfg=$grub_cfg"
+  sbsign --key "$key_file" --cert "$cert_file" \
+    --output "$temp_dir/grub.signed.efi" "$temp_dir/grub.unsigned.efi"
+  sbverify --cert "$cert_file" "$temp_dir/grub.signed.efi" >/dev/null
+  deploy_efi_image "$esp" "$temp_dir/grub.signed.efi"
+  prune_boot_generations "$gen_dir"
+)
+
+esp_device() {
+  local esp=$1 source parent partition
+  source=$(findmnt -rn -o SOURCE --mountpoint "$esp")
+  source=${source%%\[*}
+  source=$(realpath -e -- "$source")
+  [[ -b $source ]] || die "ESP source is not a block device: $source"
+  read -r parent partition < <(lsblk -dnro PKNAME,PARTN "$source")
+  [[ -n ${parent:-} && -n ${partition:-} ]] ||
+    die "could not identify the disk and partition number for $source"
+  printf '/dev/%s %s\n' "$parent" "$partition"
+}
+
+create_boot_entry() {
+  local esp=$1 before after old_order id new_id='' device partition existing line rest
+  before=$(efibootmgr)
+  existing=''
+  while IFS= read -r line; do
+    [[ $line =~ ^Boot[[:xdigit:]]{4}\*?[[:space:]]+(.*)$ ]] || continue
+    rest=${BASH_REMATCH[1]}
+    if [[ $rest == "$boot_label" || $rest == "$boot_label "* ]]; then
+      existing+="$line"$'\n'
+    fi
+  done < <(efibootmgr -v)
+  if [[ -n $existing ]]; then
+    if ! grep -Fqi "File(\\EFI\\${boot_dirname}\\shimx64.efi)" <<< "$existing"; then
+      die "a '$boot_label' firmware entry already exists with a different EFI path; remove or rename that entry first"
+    fi
+    return
+  fi
+
+  read -r device partition < <(esp_device "$esp")
+  efibootmgr --create --disk "$device" --part "$partition" \
+    --label "$boot_label" --loader "\\EFI\\${boot_dirname}\\shimx64.efi" >/dev/null
+  after=$(efibootmgr)
+  old_order=$(awk -F ': ' '$1 == "BootOrder" { print $2; exit }' <<< "$before")
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    if ! sed -nE 's/^Boot([[:xdigit:]]{4})\*?.*/\1/p' <<< "$before" | grep -qxF "$id"; then
+      new_id=$id
+      break
+    fi
+  done < <(sed -nE 's/^Boot([[:xdigit:]]{4})\*?.*/\1/p' <<< "$after")
+  [[ -n $new_id ]] || die 'efibootmgr created no detectable firmware entry'
+
+  if [[ -n $old_order ]]; then
+    efibootmgr --bootorder "$old_order,$new_id" >/dev/null
+  fi
+  printf 'Added firmware entry Boot%s (kept the existing entries first).\n' "$new_id"
+}
+
+mok_is_enrolled() {
+  local der=$1 out
+  out=$(mokutil --test-key "$der" 2>&1 || true)
+  grep -Fq 'is already enrolled' <<< "$out"
+}
+
+queue_enrollment() {
+  if mok_is_enrolled "$cert_der"; then
+    printf 'The Parch MOK is already enrolled.\n'
+    return
+  fi
+  mokutil --import "$cert_der"
+  printf 'Enrollment is queued. At the next restart, choose "%s" from the firmware one-time boot menu and confirm the key in MokManager. Then enable Secure Boot and boot that entry again.\n' "$boot_label"
+  printf 'Existing firmware entries remain ahead of the Parch entry in BootOrder.\n'
+}
+
+secureboot_enable() {
+  local mode=grub bootloader=grub requested='' arg mode_set=0
+  while (( $# )); do
+    arg=$1
+    case $arg in
+      --bootloader)
+        (( $# >= 2 )) || die 'usage: parch-secureboot enable [--bootloader grub|refind] [--mode grub|uki] [ESP]'
+        bootloader=$2
+        shift 2
+        ;;
+      --bootloader=*)
+        bootloader=${arg#--bootloader=}
+        shift
+        ;;
+      --mode)
+        (( $# >= 2 )) || die 'usage: parch-secureboot enable [--bootloader grub|refind] [--mode grub|uki] [ESP]'
+        mode=$2
+        mode_set=1
+        shift 2
+        ;;
+      --mode=*)
+        mode=${arg#--mode=}
+        mode_set=1
+        shift
+        ;;
+      --*) die "unknown enable option: $arg" ;;
+      *)
+        [[ -z $requested ]] || die 'pass only one ESP mount point'
+        requested=$arg
+        shift
+        ;;
+    esac
+  done
+  case $bootloader in
+    grub) ;;
+    refind)
+      (( mode_set )) || mode=uki
+      [[ $mode == uki ]] || die 'rEFInd Secure Boot requires --mode uki so the initramfs and command line are covered by the signed image'
+      ;;
+    *) die "unknown Secure Boot bootloader '$bootloader'; choose grub or refind" ;;
+  esac
+  case $mode in grub|uki) ;; *) die "unknown Secure Boot mode '$mode'; choose grub or uki" ;; esac
+
+  as_root
+  check_platform
+  migrate_legacy_config
+  select_bootloader "$bootloader"
+  local esp
+  esp=$(find_esp "$requested")
+  [[ -r /boot/vmlinuz-linux && -r /boot/initramfs-linux.img ]] ||
+    die 'the standard Parch linux kernel and initramfs must exist under /boot'
+  case $bootloader:$mode in
+    grub:grub)
+      need grub-mkstandalone
+      [[ -r /usr/share/grub/sbat.csv ]] || die 'GRUB SBAT metadata is missing at /usr/share/grub/sbat.csv'
+      grub_boot_details >/dev/null
+      ;;
+    grub:uki)
+      need ukify
+      ;;
+    refind:uki)
+      need ukify
+      [[ -r /usr/share/refind/refind_x64.efi ]] || die 'rEFInd is missing; install the refind package first'
+      refind_boot_details "$esp" >/dev/null
+      ;;
+  esac
+  ensure_config_dir
+  make_mok_key
+  case $bootloader:$mode in
+    grub:grub) make_grub_signing_key; build_standalone_grub "$esp" ;;
+    grub:uki) build_uki "$esp" ;;
+    refind:uki) build_refind "$esp" ;;
+  esac
+  stage_shim "$esp"
+  record_setup "$esp" "$bootloader" "$mode"
+  create_boot_entry "$esp"
+  queue_enrollment
+  printf 'Enabled Parch Secure Boot with %s (%s mode).\n' "$bootloader" "$mode"
+}
+
+stage_shim() {
+  local esp=$1
+  [[ -s $esp/EFI/$boot_dirname/shimx64.efi &&
+    -s $esp/EFI/$boot_dirname/mmx64.efi &&
+    -s $esp/EFI/$boot_dirname/Parch-MOK.der ]] ||
+    die 'Parch shim files are missing after EFI deployment'
+}
+
+secureboot_update() {
+  local quiet=0 arg esp mode bootloader
+  for arg in "$@"; do
+    case $arg in
+      --quiet) quiet=1 ;;
+      *) die "unknown update option: $arg" ;;
+    esac
+  done
+  [[ -s $esp_file || -s $legacy_config_dir/esp ]] || return 0
+  as_root
+  migrate_legacy_config
+  check_platform
+  esp=$(read_esp)
+  mode=$(read_mode)
+  bootloader=$(read_bootloader)
+  select_bootloader "$bootloader"
+  case $bootloader:$mode in
+    grub:grub) make_grub_signing_key; build_standalone_grub "$esp" ;;
+    grub:uki) build_uki "$esp" ;;
+    refind:uki) build_refind "$esp" ;;
+    *) die "unsupported saved bootloader/mode combination: $bootloader/$mode" ;;
+  esac
+  stage_shim "$esp"
+  record_setup "$esp" "$bootloader" "$mode"
+  (( quiet )) || printf 'Updated and signed Parch Secure Boot with %s (%s mode) on %s.\n' "$bootloader" "$mode" "$esp"
+}
+
+secureboot_disable() {
+  local esp line id path bootloader rest
+  as_root
+  [[ -s $esp_file || -s $legacy_config_dir/esp ]] || {
+    printf 'Parch Secure Boot is not configured.\n'
+    return 0
+  }
+  migrate_legacy_config
+  if mokutil --sb-state 2>/dev/null | grep -q '^SecureBoot enabled'; then
+    die 'disable Secure Boot in firmware and boot the normal GRUB entry before removing its Secure Boot files'
+  fi
+  esp=$(read_esp)
+  bootloader=$(read_bootloader)
+  select_bootloader "$bootloader"
+  if [[ -d /sys/firmware/efi ]] && command -v efibootmgr >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [[ $line =~ ^Boot([[:xdigit:]]{4})\*?[[:space:]]+(.*)$ ]] || continue
+      id=${BASH_REMATCH[1]}
+      rest=${BASH_REMATCH[2]}
+      [[ $rest == "$boot_label" || $rest == "$boot_label "* ]] || continue
+      efibootmgr --bootnum "$id" --delete-bootnum >/dev/null
+    done < <(efibootmgr -v)
+  fi
+  for path in grubx64.efi shimx64.efi mmx64.efi Parch-MOK.der; do
+    rm -f -- "$esp/EFI/$boot_dirname/$path"
+  done
+  if [[ $bootloader == refind ]]; then
+    rm -f -- "$esp/EFI/$boot_dirname/refind.conf" \
+      "$esp/EFI/$boot_dirname/drivers_x64/ext4_x64.efi" \
+      "$esp/EFI/$boot_dirname/drivers_x64/btrfs_x64.efi"
+    rm -rf -- "$esp/EFI/$boot_dirname/themes"
+    rmdir -- "$esp/EFI/$boot_dirname/drivers_x64" 2>/dev/null || true
+  fi
+  rmdir -- "$esp/EFI/$boot_dirname" 2>/dev/null || true
+  rm -f -- "$esp_file" "$mode_file" "$bootloader_file"
+  rm -f -- "$legacy_config_dir/esp" "$legacy_config_dir/mode" "$legacy_config_dir/bootloader"
+  if [[ $bootloader == refind ]]; then
+    rm -f -- "$esp/EFI/Linux/ParchLinux.efi" /boot/EFI/Linux/ParchLinux.efi
+    rmdir -- "$esp/EFI/Linux" 2>/dev/null || true
+    rmdir -- /boot/EFI/Linux 2>/dev/null || true
+    rmdir -- /boot/EFI 2>/dev/null || true
+  elif [[ -d $boot_staging ]]; then
+    find "$boot_staging" -mindepth 1 -maxdepth 1 -type d -name 'generation-*' -exec rm -rf -- {} +
+    rmdir -- "$boot_staging" 2>/dev/null || true
+  fi
+  printf 'Removed the Parch Secure Boot files and firmware entry. Signing keys remain in %s.\n' "$config_dir"
+}
+
+secureboot_status() {
+  local esp='not configured' mode='not configured' bootloader='not configured' state_dir=$config_dir
+  if [[ ! -s $esp_file && -s $legacy_config_dir/esp ]]; then
+    state_dir=$legacy_config_dir
+  fi
+  printf 'Secure Boot firmware state: '
+  if command -v mokutil >/dev/null 2>&1; then
+    mokutil --sb-state 2>&1 || true
+  else
+    printf 'mokutil is unavailable\n'
+  fi
+  if [[ -d $state_dir && ! -r $state_dir ]]; then
+    printf 'Configuration directory %s is not readable; re-run with sudo.\n' "$state_dir"
+    return 0
+  fi
+  if [[ -s $state_dir/esp ]]; then
+    IFS= read -r esp < "$state_dir/esp"
+    [[ ! -s $state_dir/mode ]] || IFS= read -r mode < "$state_dir/mode"
+    bootloader=grub
+    [[ ! -s $state_dir/bootloader ]] || IFS= read -r bootloader < "$state_dir/bootloader"
+  fi
+  printf 'Parch Secure Boot ESP: %s\n' "$esp"
+  printf 'Parch Secure Boot bootloader: %s\n' "$bootloader"
+  printf 'Parch Secure Boot mode: %s\n' "$mode"
+  if [[ -r $state_dir/mok.key && -r $state_dir/mok.der ]]; then
+    printf 'Parch MOK files: present in %s\n' "$state_dir"
+    if mok_is_enrolled "$state_dir/mok.der"; then
+      printf 'Parch MOK enrollment: enrolled\n'
+    else
+      printf 'Parch MOK enrollment: not detected\n'
+    fi
+  else
+    printf 'Parch MOK files: not created\n'
+  fi
+  if [[ -s $state_dir/grub-signing.fingerprint ]]; then
+    printf 'GRUB file-signing key: present in %s/gnupg\n' "$state_dir"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  parch-secureboot enable [--bootloader grub|refind] [--mode grub|uki] [ESP]
+  parch-secureboot update [--quiet]
+  parch-secureboot disable
+  parch-secureboot status
+  parch-secureboot enroll
+
+The default bootloader is grub and the default mode is grub: shim loads a compact
+signed standalone GRUB, which loads a MOK-signed kernel and GPG-signed initramfs
+(and microcode) from unencrypted ext2/3/4 under /boot. The grub uki mode stores one signed UKI on the ESP. The refind bootloader uses
+a signed rEFInd and boots a signed UKI stored directly on the ESP (so it works
+with btrfs, ext2/3/4, and other /boot filesystems without needing a filesystem
+driver). rEFInd is installed with --bootloader refind --mode uki.
+
+If ESP is omitted, enable detects one mounted FAT ESP at /efi, /boot/efi, or /boot.
+EOF
+}
+
+case ${1:-} in
+  enable)
+    shift
+    secureboot_enable "$@"
+    ;;
+  update)
+    shift
+    secureboot_update "$@"
+    ;;
+  disable)
+    shift
+    (( $# == 0 )) || die 'usage: parch-secureboot disable'
+    secureboot_disable
+    ;;
+  status)
+    shift
+    (( $# == 0 )) || die 'usage: parch-secureboot status'
+    secureboot_status
+    ;;
+  enroll)
+    shift
+    (( $# == 0 )) || die 'usage: parch-secureboot enroll'
+    as_root
+    migrate_legacy_config
+    [[ -s $esp_file ]] || die 'Secure Boot is not enabled yet; run: sudo parch-secureboot enable'
+    [[ -r $cert_der ]] || die "Parch MOK certificate is missing from $config_dir"
+    mokutil --import "$cert_der"
+    ;;
+  *) usage; exit 2 ;;
+esac
