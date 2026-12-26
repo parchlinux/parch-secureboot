@@ -1,7 +1,7 @@
 # Maintainer: Parch Linux
 pkgname=parch-secureboot
 pkgver=1
-pkgrel=3
+pkgrel=4
 pkgdesc='Opt-in shim-based Secure Boot setup for Parch Linux'
 arch=('x86_64')
 url='https://parchlinux.com/'
@@ -31,7 +31,7 @@ source=(
   'zzzz99-parch-secureboot.hook'
 )
 sha256sums=(
-  '0dfb74044a54ae5d145cfcab42c18e1a6117200e52d5eed0dbb844d4b8ef6938'
+  'cd0db225071f0220a8e7c1022d80af4a7b1c1083aeb29b4e7144d6984650fc87'
   '883545847cd2ef8c49e95138a5381eba763a9b4473df7b61be4d06d521204eb1'
 )
 

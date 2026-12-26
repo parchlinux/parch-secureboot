@@ -292,6 +292,10 @@ check_esp_capacity() {
       size=$(stat -c '%s' "$target")
       reclaimable=$((reclaimable + size))
     fi
+    if [[ -d /usr/share/refind/themes/parch-minimal && -r /usr/share/refind/themes/parch-minimal/theme.conf ]]; then
+      size=$(du -sb /usr/share/refind/themes/parch-minimal | awk '{print $1}')
+      [[ $size =~ ^[0-9]+$ ]] && required=$((required + size))
+    fi
   fi
   available=$(df -B1 --output=avail "$esp" | tail -n 1 | tr -d '[:space:]')
   [[ $available =~ ^[0-9]+$ ]] || die "could not read free space for ESP $esp"
@@ -333,9 +337,6 @@ deploy_efi_image() (
   trap rollback_efi_deploy EXIT
 
   update_started=1
-  for name in "${owned[@]}"; do
-    rm -f -- "$efi_dir/$name"
-  done
   temp_dir=$(mktemp -d "$efi_dir/.parch-update.XXXXXXXX")
   install -m 0644 /usr/share/shim-signed/shimx64.efi "$temp_dir/shimx64.efi"
   install -m 0644 /usr/share/shim-signed/mmx64.efi "$temp_dir/mmx64.efi"
@@ -418,24 +419,44 @@ deploy_refind_files() (
   mv -f -- "$uki_temp" "$uki_path"
   uki_temp=''
   if [[ -d /usr/share/refind/themes/parch-minimal && -r /usr/share/refind/themes/parch-minimal/theme.conf ]]; then
-    rm -rf -- "$efi_dir/themes/parch-minimal"
+    local theme_tmp
     install -d -m 0755 "$efi_dir/themes"
-    cp -r -- /usr/share/refind/themes/parch-minimal "$efi_dir/themes/parch-minimal"
+    theme_tmp=$(mktemp -d "$efi_dir/themes/.parch-minimal.XXXXXXXX")
+    cp -r -- /usr/share/refind/themes/parch-minimal/. "$theme_tmp/"
+    rm -rf -- "$efi_dir/themes/parch-minimal"
+    mv -- "$theme_tmp" "$efi_dir/themes/parch-minimal"
   fi
   committed=1
   rm -rf -- "$temp_dir" "$backup_dir"
   trap - EXIT
 )
 
+detect_kernel() {
+  local candidate name initramfs
+  if [[ -r /boot/vmlinuz-linux && -r /boot/initramfs-linux.img ]]; then
+    printf '%s\n%s\n%s\n' 'linux' '/boot/vmlinuz-linux' '/boot/initramfs-linux.img'
+    return
+  fi
+  for candidate in /boot/vmlinuz-*; do
+    [[ -r $candidate ]] || continue
+    name=${candidate#/boot/vmlinuz-}
+    initramfs="/boot/initramfs-$name.img"
+    if [[ -r $initramfs ]]; then
+      printf '%s\n%s\n%s\n' "$name" "$candidate" "$initramfs"
+      return
+    fi
+  done
+  die 'no readable kernel/initramfs pair found under /boot (expected vmlinuz-<name> and initramfs-<name>.img)'
+}
+
 build_signed_uki() (
   local output=$1
-  local kernel=/boot/vmlinuz-linux
-  local initramfs=/boot/initramfs-linux.img
-  local temp_dir vendor_id
-  local -a initrd_args=()
+  local kernel initramfs temp_dir vendor_id
+  local -a kernel_info=() initrd_args=()
   need ukify
-  [[ -r $kernel ]] || die "missing $kernel; install the Parch linux kernel first"
-  [[ -r $initramfs ]] || die "missing $initramfs; generate the initramfs first"
+  readarray -t kernel_info < <(detect_kernel)
+  kernel=${kernel_info[1]}
+  initramfs=${kernel_info[2]}
   [[ -r $key_file && -r $cert_file ]] || die "MOK signing key is missing from $config_dir"
   ensure_cmdline
 
@@ -472,11 +493,11 @@ build_uki() (
 )
 
 grub_boot_details() {
-  local boot_fs boot_target boot_source boot_uuid
+  local boot_fs boot_target boot_source boot_uuid fsroot prefix=''
   boot_fs=$(findmnt -rn -o FSTYPE --target /boot)
   case $boot_fs in
-    ext2|ext3|ext4) ;;
-    *) die "standalone GRUB mode needs an unencrypted ext2/3/4 filesystem for /boot; found $boot_fs" ;;
+    ext2|ext3|ext4|btrfs) ;;
+    *) die "standalone GRUB mode needs an unencrypted ext2/3/4 or btrfs filesystem for /boot; found $boot_fs" ;;
   esac
   boot_target=$(findmnt -rn -o TARGET --target /boot)
   boot_source=$(findmnt -rn -o SOURCE --target /boot)
@@ -487,11 +508,18 @@ grub_boot_details() {
   esac
   boot_uuid=$(blkid -s UUID -o value "$boot_source")
   [[ -n $boot_uuid ]] || die "could not get a filesystem UUID for /boot source $boot_source"
-  if [[ $boot_target == /boot ]]; then
-    printf '%s\n%s\n' "$boot_uuid" ''
-  else
-    printf '%s\n%s\n' "$boot_uuid" '/boot'
+  if [[ $boot_fs == btrfs ]]; then
+    fsroot=$(findmnt -rn -o FSROOT --target /boot)
+    fsroot=${fsroot%/}
+    if [[ $boot_target == /boot ]]; then
+      prefix=$fsroot
+    else
+      prefix="${fsroot}/boot"
+    fi
+  elif [[ $boot_target != /boot ]]; then
+    prefix='/boot'
   fi
+  printf '%s\n%s\n%s\n' "$boot_uuid" "$prefix" "$boot_fs"
 }
 
 refind_boot_details() {
@@ -562,14 +590,15 @@ prune_boot_generations() {
 
 build_standalone_grub() (
   local esp=$1
-  local kernel=/boot/vmlinuz-linux
-  local initramfs=/boot/initramfs-linux.img
-  local vendor_id microcode='' fingerprint generation boot_uuid boot_prefix cmdline
+  local kernel_name kernel initramfs
+  local vendor_id microcode='' fingerprint generation boot_uuid boot_prefix boot_fs cmdline
   local temp_dir gen_tmp gen_dir grub_cfg kernel_path initramfs_path microcode_path='' modules sbat_file
-  local -a boot_details=()
+  local -a kernel_info=() boot_details=()
   need grub-mkstandalone
-  [[ -r $kernel ]] || die "missing $kernel; install the Parch linux kernel first"
-  [[ -r $initramfs ]] || die "missing $initramfs; generate the initramfs first"
+  readarray -t kernel_info < <(detect_kernel)
+  kernel_name=${kernel_info[0]}
+  kernel=${kernel_info[1]}
+  initramfs=${kernel_info[2]}
   [[ -r $key_file && -r $cert_file ]] || die "MOK signing key is missing from $config_dir"
   [[ -r /usr/share/grub/sbat.csv ]] || die 'GRUB SBAT metadata is missing at /usr/share/grub/sbat.csv'
   ensure_cmdline
@@ -578,6 +607,7 @@ build_standalone_grub() (
   readarray -t boot_details < <(grub_boot_details)
   boot_uuid=${boot_details[0]}
   boot_prefix=${boot_details[1]}
+  boot_fs=${boot_details[2]}
 
   vendor_id=$(awk -F ': *' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo)
   case $vendor_id in
@@ -596,11 +626,11 @@ build_standalone_grub() (
   trap 'rm -rf -- "$gen_tmp" "$temp_dir"' EXIT
 
   sbsign --key "$key_file" --cert "$cert_file" \
-    --output "$gen_tmp/vmlinuz-linux.signed" "$kernel"
-  sbverify --cert "$cert_file" "$gen_tmp/vmlinuz-linux.signed" >/dev/null
-  gpg_sign_file "$fingerprint" "$gen_tmp/vmlinuz-linux.signed"
-  install -m 0644 "$initramfs" "$gen_tmp/initramfs-linux.img"
-  gpg_sign_file "$fingerprint" "$gen_tmp/initramfs-linux.img"
+    --output "$gen_tmp/vmlinuz-${kernel_name}.signed" "$kernel"
+  sbverify --cert "$cert_file" "$gen_tmp/vmlinuz-${kernel_name}.signed" >/dev/null
+  gpg_sign_file "$fingerprint" "$gen_tmp/vmlinuz-${kernel_name}.signed"
+  install -m 0644 "$initramfs" "$gen_tmp/initramfs-${kernel_name}.img"
+  gpg_sign_file "$fingerprint" "$gen_tmp/initramfs-${kernel_name}.img"
   if [[ -n $microcode ]]; then
     install -m 0644 "$microcode" "$gen_tmp/$(basename "$microcode")"
     gpg_sign_file "$fingerprint" "$gen_tmp/$(basename "$microcode")"
@@ -613,12 +643,12 @@ build_standalone_grub() (
   mv -- "$gen_tmp" "$gen_dir"
   gen_tmp=''
 
-  [[ -r $gen_dir/vmlinuz-linux.signed && -r $gen_dir/vmlinuz-linux.signed.sig &&
-    -r $gen_dir/initramfs-linux.img && -r $gen_dir/initramfs-linux.img.sig ]] ||
+  [[ -r $gen_dir/vmlinuz-${kernel_name}.signed && -r $gen_dir/vmlinuz-${kernel_name}.signed.sig &&
+    -r $gen_dir/initramfs-${kernel_name}.img && -r $gen_dir/initramfs-${kernel_name}.img.sig ]] ||
     die 'signed kernel or initramfs staging files are incomplete'
 
-  kernel_path="$boot_prefix/parch-grub-secureboot/generation-$generation/vmlinuz-linux.signed"
-  initramfs_path="$boot_prefix/parch-grub-secureboot/generation-$generation/initramfs-linux.img"
+  kernel_path="$boot_prefix/parch-grub-secureboot/generation-$generation/vmlinuz-${kernel_name}.signed"
+  initramfs_path="$boot_prefix/parch-grub-secureboot/generation-$generation/initramfs-${kernel_name}.img"
   cmdline=$(< /etc/kernel/cmdline)
   [[ -n $cmdline && $cmdline != *$'\n'* ]] || die '/etc/kernel/cmdline must contain one non-empty line'
   grub_cfg="$temp_dir/grub.cfg"
@@ -635,11 +665,15 @@ build_standalone_grub() (
   } > "$grub_cfg"
 
   modules='boot ext2 gcry_rsa gcry_sha256 gcry_sha512 linux normal part_gpt pgp pubkey search search_fs_uuid'
-  # GRUB 2.16 is built with global SBAT generation 6; the packaged CSV may lag at 4.
+  if [[ $boot_fs == btrfs ]]; then
+    modules+=' btrfs'
+  fi
+  # Ensure GRUB global SBAT generation is at least 6 (GRUB 2.16+); never downgrade newer CSVs.
   sbat_file="$temp_dir/sbat.csv"
-  awk -F, 'BEGIN { OFS="," } $1 == "grub" { $2=6 } { print }' \
+  awk -F, 'BEGIN { OFS="," } $1 == "grub" && ($2 + 0) < 6 { $2=6 } { print }' \
     /usr/share/grub/sbat.csv > "$sbat_file"
-  grep -q '^grub,6,' "$sbat_file" || die 'could not set the GRUB global SBAT generation to 6'
+  awk -F, '$1 == "grub" && ($2 + 0) >= 6 { ok=1 } END { exit !ok }' "$sbat_file" ||
+    die 'could not ensure the GRUB global SBAT generation is at least 6'
   grub-mkstandalone \
     --format=x86_64-efi \
     --output="$temp_dir/grub.unsigned.efi" \
@@ -701,8 +735,11 @@ create_boot_entry() {
 
   if [[ -n $old_order ]]; then
     efibootmgr --bootorder "$old_order,$new_id" >/dev/null
+    printf 'Added firmware entry Boot%s (kept existing entries first).\n' "$new_id"
+    printf 'Note: to avoid a Secure Boot violation prompt from an unsigned entry ahead of it, move "%s" to the top of BootOrder in BIOS or run: sudo efibootmgr --bootorder %s,%s\n' "$boot_label" "$new_id" "$old_order"
+  else
+    printf 'Added firmware entry Boot%s.\n' "$new_id"
   fi
-  printf 'Added firmware entry Boot%s (kept the existing entries first).\n' "$new_id"
 }
 
 mok_is_enrolled() {
@@ -770,8 +807,7 @@ secureboot_enable() {
   select_bootloader "$bootloader"
   local esp
   esp=$(find_esp "$requested")
-  [[ -r /boot/vmlinuz-linux && -r /boot/initramfs-linux.img ]] ||
-    die 'the standard Parch linux kernel and initramfs must exist under /boot'
+  detect_kernel >/dev/null
   case $bootloader:$mode in
     grub:grub)
       need grub-mkstandalone
@@ -969,7 +1005,11 @@ case ${1:-} in
     migrate_legacy_config
     [[ -s $esp_file ]] || die 'Secure Boot is not enabled yet; run: sudo parch-secureboot enable'
     [[ -r $cert_der ]] || die "Parch MOK certificate is missing from $config_dir"
-    mokutil --import "$cert_der"
+    if mok_is_enrolled "$cert_der"; then
+      printf 'The Parch MOK is already enrolled.\n'
+    else
+      mokutil --import "$cert_der"
+    fi
     ;;
   *) usage; exit 2 ;;
 esac
